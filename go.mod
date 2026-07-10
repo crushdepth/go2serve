@@ -9,7 +9,7 @@ go 1.26
 toolchain go1.26.3
 
 require (
-	golang.org/x/crypto v0.51.0
+	golang.org/x/crypto v0.52.0
 	golang.org/x/net v0.55.0
 )
 
