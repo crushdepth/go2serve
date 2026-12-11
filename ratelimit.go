@@ -6,6 +6,7 @@ package main
 import (
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -81,9 +82,14 @@ func (rl *rateLimiter) allow(ip string) bool {
 
 // clientIP extracts the client IP for rate limiting. If the direct peer is a
 // trusted proxy, the X-Forwarded-For chain is walked right-to-left, skipping
-// trusted proxy IPs, to find the first non-trusted client IP. Entries that
-// cannot be parsed as IPs are ignored (treated as corrupt/spoofed). If no
-// valid non-trusted IP is found, RemoteAddr is used.
+// trusted proxy IPs, to find the first non-trusted client IP.
+//
+// Only entries to the *left* of the trusted hops are attacker-controlled, so
+// the walk must never continue past an entry it cannot interpret: skipping a
+// proxy-written "ip:port" or "unknown" would land on a value the client wrote.
+// Entries of the form "ip", "ip:port" and "[v6]:port" are accepted; on
+// anything else (or an empty entry) the walk stops and the direct peer's
+// address is used, so all such requests share the proxy's bucket.
 func (rl *rateLimiter) clientIP(r *http.Request) string {
 	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
 	if ip == "" {
@@ -101,19 +107,28 @@ func (rl *rateLimiter) clientIP(r *http.Request) string {
 	}
 	parts := strings.Split(xff, ",")
 	for i := len(parts) - 1; i >= 0; i-- {
-		candidate := strings.TrimSpace(parts[i])
-		if candidate == "" {
-			continue
+		addr, ok := parseForwardedAddr(strings.TrimSpace(parts[i]))
+		if !ok {
+			return ip
 		}
-		candidateIP := net.ParseIP(candidate)
-		if candidateIP == nil {
-			continue
-		}
-		if !rl.isTrusted(candidateIP) {
-			return candidateIP.String()
+		if !rl.isTrusted(net.IP(addr.AsSlice())) {
+			return addr.String()
 		}
 	}
 	return ip
+}
+
+// parseForwardedAddr parses one X-Forwarded-For entry: a bare IP, "ip:port"
+// or "[v6]:port". IPv4-mapped IPv6 addresses are unmapped so that they share
+// the IPv4 bucket and match IPv4 trusted ranges.
+func parseForwardedAddr(s string) (netip.Addr, bool) {
+	if addr, err := netip.ParseAddr(s); err == nil {
+		return addr.WithZone("").Unmap(), true
+	}
+	if ap, err := netip.ParseAddrPort(s); err == nil {
+		return ap.Addr().WithZone("").Unmap(), true
+	}
+	return netip.Addr{}, false
 }
 
 // bucketKey normalises a client IP into the key used for its rate-limit bucket.
@@ -134,10 +149,15 @@ func bucketKey(ip string) string {
 }
 
 func (rl *rateLimiter) isTrusted(ip net.IP) bool {
+	return ipTrusted(ip, rl.trustedProxies)
+}
+
+// ipTrusted reports whether ip falls inside any of the trusted ranges.
+func ipTrusted(ip net.IP, trusted []*net.IPNet) bool {
 	if ip == nil {
 		return false
 	}
-	for _, cidr := range rl.trustedProxies {
+	for _, cidr := range trusted {
 		if cidr.Contains(ip) {
 			return true
 		}
@@ -157,9 +177,31 @@ func (rl *rateLimiter) wrap(next http.Handler) http.Handler {
 	})
 }
 
+// staleAfter is how long an entry must be idle before cleanup evicts it: twice
+// the time an empty bucket takes to refill, so an evicted client would have
+// had a full bucket anyway. Computed in floating point (truncating burst/rate
+// to whole seconds first made it 0 whenever burst < rate, so every entry,
+// even a drained one, was evicted on every pass), floored at one second and
+// capped at 24 hours to avoid overflow for tiny rates.
+func (rl *rateLimiter) staleAfter() time.Duration {
+	d := 2 * rl.burst / rl.rate * float64(time.Second)
+	switch {
+	case d < float64(time.Second):
+		return time.Second
+	case d > float64(24*time.Hour):
+		return 24 * time.Hour
+	}
+	return time.Duration(d)
+}
+
 // cleanup runs in its own goroutine and evicts IP entries that have been idle
 // long enough to have fully refilled their token bucket. It runs every 60
 // seconds and exits when the done channel is closed.
+//
+// A request that Loaded an entry just before cleanup Deletes it updates an
+// orphaned entry, and that client's next request starts a fresh bucket. The
+// window is tiny and the gain at most one extra burst per client per pass, so
+// it is accepted rather than paying for a global lock on every request.
 func (rl *rateLimiter) cleanup() {
 	ticker := time.NewTicker(60 * time.Second)
 	defer ticker.Stop()
@@ -168,7 +210,7 @@ func (rl *rateLimiter) cleanup() {
 		case <-rl.done:
 			return
 		case <-ticker.C:
-			stale := time.Now().Add(-2 * time.Duration(rl.burst/rl.rate) * time.Second)
+			stale := time.Now().Add(-rl.staleAfter())
 			rl.ips.Range(func(key, val any) bool {
 				entry := val.(*ipEntry)
 				entry.mu.Lock()

@@ -17,13 +17,21 @@ volumes:
   - /home/your/website:/srv:ro
 ```
 
+(Or put that in a `docker-compose.override.yml`, which git ignores and `docker compose`
+loads automatically, so your path never shows up in `git status`. See the README.)
+
 ## 3. Run
 
 ```bash
 make up
 ```
 
-Your files are now being served on port 80. Verify by visiting the appropriate address for your setup — `http://localhost`, your machine's IP, or your domain name.
+Your files are now being served over plain HTTP on port 80. Verify by visiting `http://localhost` or your machine's LAN address.
+
+Plain HTTP is meant for a trusted network (your machine, a LAN, an internal network): traffic is
+unencrypted. If the server is reachable from the internet, enable HTTPS (step 4). On a LAN, also
+add `"--allowed-hosts", "localhost,<your machine's name or IP>"` to the `command:` list, so that
+a malicious web page cannot read your files through DNS rebinding.
 
 ## 4. Enable HTTPS (optional)
 
@@ -65,10 +73,13 @@ ports:
 volumes:
   - /home/your/website:/srv:ro
   - /path/to/certs:/certs:ro
-command: ["--root", "/srv", "--cert", "/certs/cert.pem", "--key", "/certs/key.pem"]
+command: ["--root", "/srv", "--cert", "/certs/cert.pem", "--key", "/certs/key.pem", "--host", "example.com"]
 ```
 
-Certificates are re-read from disk every 60 seconds, so rotation requires no restart.
+Replace `example.com` with the name on your certificate: `--host` is required in this mode (it
+is the name the HTTP listener redirects to). Keep the certificate and key outside the served
+directory; go2serve refuses to start otherwise. They are checked at startup and re-read from
+disk every 60 seconds, so rotation requires no restart.
 
 ## Other commands
 

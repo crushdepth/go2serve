@@ -21,16 +21,37 @@ Security fixes are made against the latest tagged release. Older tags are not pa
 ### What go2serve defends against
 
 - **Path traversal and symlink escape.** Every request path is cleaned and resolved; a
-  path that resolves outside the document root — including via symlinks — is rejected.
-- **Hidden-file exposure.** Dotfiles (`.git/`, `.env`, `.htpasswd`, editor swap files,
-  etc.) return 404 and are omitted from directory listings, whether referenced directly or
-  reached through a non-dotfile symlink. `.well-known/` (RFC 8615) is the deliberate
-  exception so `security.txt`, ACME challenges, and app-association files are served.
-- **Transport security.** TLS 1.2+ only. Optional HSTS, configurable CSP, and the
+  path that resolves outside the document root — including via symlinks — gets the same
+  404 as a missing file, so responses do not reveal what exists outside the root. The
+  final open goes through an `os.Root` handle, which cannot leave the root even if the
+  path changes after it was checked.
+- **Hidden-file exposure.** Dotfiles (`.git/`, `.env`, `.htpasswd`, Vim `.swp` files,
+  etc.) and editor backups (`file~`, `#file#`) return 404 and are omitted from directory
+  listings, whether referenced directly or reached through a non-dotfile symlink. The
+  top-level `.well-known/` (RFC 8615) is the deliberate exception so `security.txt`, ACME
+  challenges, and app-association files are served. Other backup names (`*.bak`, `*.orig`)
+  are **not** hidden.
+- **Special files.** Only regular files and directories are served; FIFOs, sockets and
+  device nodes return 404 (opening a FIFO would otherwise block a request forever).
+- **Directory listings.** With `--no-listing`, a directory without a servable
+  `index.html` returns 403, and reading a directory fails outright, so a listing is never
+  produced.
+- **Secrets next to content.** go2serve refuses to start if the TLS key, certificate or
+  Let's Encrypt cache is inside the document root, or if the root is `/`.
+- **Transport security.** When HTTPS is enabled, TLS 1.2+ only (set explicitly in both
+  HTTPS modes). The default, HTTP-only mode is unencrypted and meant for trusted networks.
+- **Response headers.** Optional HSTS (HTTPS listener only), configurable CSP, and the
   `X-Content-Type-Options`, `X-Frame-Options`, and `Referrer-Policy` headers are set on
-  every response.
-- **Resource exhaustion.** Per-IP token-bucket rate limiting, a concurrent-connection cap,
-  bounded header/read timeouts, and a slowloris guard.
+  every response, including 429s and redirects. Only `GET` and `HEAD` are accepted.
+- **Resource exhaustion.** Per-IP token-bucket rate limiting; a per-IP concurrent-connection
+  cap and a global cap per listener; a write-stall timeout, per connection and per HTTP/2
+  stream, that drops clients that stop (or nearly stop) reading a response; bounded header size (32 KiB) and header/read/idle timeouts with a
+  slowloris guard; throttled logging of TLS handshake errors. Flag values that would
+  silently disable a limit (NaN, negative durations) are refused.
+- **DNS rebinding (opt-in).** `--allowed-hosts` rejects requests for any other `Host`.
+  Set it when serving on localhost or a LAN, where network position is the only access
+  control; without it, a web page can rebind its own name to your server's address and
+  read your files through a visitor's browser.
 - **No control surface.** There is no HTTP shutdown or admin endpoint; the process
   lifecycle is the server lifecycle.
 
@@ -38,10 +59,18 @@ Security fixes are made against the latest tagged release. Older tags are not pa
 
 - **Authentication / authorization.** go2serve serves everything under the document root
   to everyone. Put it behind a reverse proxy or VPN if you need access control.
-- **A writable-volume symlink race.** There is an inherent TOCTOU window between resolving
-  a symlink and opening the file (see the `safeFS` type documentation in `handler.go`). On the standard
-  read-only volume deployment (`:ro`) this is not exploitable; on a writable volume an
-  attacker who can create symlinks could race the check. **Serve from a read-only volume.**
+- **Someone who can write to the document root.** Policy checks (hidden files, listings)
+  run on the resolved path before the file is opened. Because the open itself goes
+  through `os.Root`, racing that window can never reach a file *outside* the root, but a
+  writer who swaps paths at the right moment could get a hidden file *inside* the root
+  served, or make a request hang by swapping in a FIFO. Note that `:ro` stops only the
+  container from writing; a deploy job, CMS or other user writing to the host directory
+  is still a writer. **Treat write access to the document root as full control of what
+  is served.**
+- **Untrusted uploads.** Everything under the root is served from the site's origin, so
+  HTML, SVG or other active content runs as script there. If any part of the root holds
+  files from untrusted users, serve it from a separate origin, or set a restrictive
+  `--csp` such as `default-src 'none'; sandbox`.
 - **CDN / DDoS-scale traffic.** The rate limiter protects a single instance; it is not a
   substitute for an edge network.
 
@@ -80,16 +109,22 @@ make verify        # runs `go mod verify`, builds, and prints the binary sha256
 Run it from a clean checkout of a release tag; the printed `sha256` should match what
 another builder on the same OS/architecture gets.
 
-The pinned toolchain is used only under the default `GOTOOLCHAIN=auto` (which fetches
-`go1.26.12` automatically). If you have overridden `GOTOOLCHAIN=local` with a different Go
-patch, force the pinned one explicitly:
+`make verify` refuses to run on a modified or untracked-file tree (`go build` compiles every
+`.go` file present), and the Makefile sets `GOTOOLCHAIN` to the exact version pinned in
+`go.mod`, downloading it (checksum-verified) if needed. That matters because the `toolchain`
+line in `go.mod` only *upgrades* an older local Go; a newer local Go would otherwise be used
+as-is. If you run `go build` by hand, force the pinned compiler the same way:
 
 ```bash
-GOTOOLCHAIN=go1.26.12 make verify
+GOTOOLCHAIN=go1.26.12 go build ...
 ```
 
 A hash mismatch from a different toolchain means a different *compiler*, not a tampered
 source — but matching the pinned toolchain is what makes the comparison meaningful.
+
+The pinned toolchain and modules do not update themselves. CI runs `govulncheck` against
+them on every push and weekly, and Dependabot proposes updates; when the `golang` base
+image is bumped, bump the `toolchain` line in `go.mod` to the same version.
 
 ## Verify the source is authentic
 

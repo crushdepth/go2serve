@@ -5,8 +5,8 @@ A lightweight static file webserver. Secure defaults, single binary, deploy anyw
 ## Design principles
 
 - Standard library first — exactly three dependencies, all under `golang.org/x/*` (the Go team's extended stdlib), pinned by hash and verified at build
-- Emphasis on secure default operation — path traversal prevention, security headers, TLS 1.2+
-- Hidden files are never served — dotfiles such as `.git/`, `.env`, `.htpasswd` and editor swap files return 404 and are omitted from directory listings. The `.well-known/` directory (RFC 8615) is the deliberate exception, so `security.txt`, app-association files, etc. are served normally.
+- Emphasis on secure default operation — path traversal prevention, security headers, per-IP rate and connection limits, TLS 1.2+ when HTTPS is enabled
+- Hidden files are never served — dotfiles such as `.git/`, `.env`, `.htpasswd`, Vim `.swp` files, and editor backups (`file~`, `#file#`) return 404 and are omitted from directory listings. The top-level `.well-known/` directory (RFC 8615) is the deliberate exception, so `security.txt`, app-association files, etc. are served normally. Other backup names such as `*.bak` or `*.orig` are **not** hidden — keep them out of the document root.
 - Lightweight — no CGO, single static binary, runs in a scratch Docker image
 
 ---
@@ -18,6 +18,15 @@ Before running go2serve, you must configure which directory to serve. Edit `dock
 ```yaml
 volumes:
   - /path/to/files:/srv:ro    # <-- change /path/to/files to your intended webroot directory.
+```
+
+To keep your local path out of git, put it in a `docker-compose.override.yml` instead (git-ignored, and loaded automatically by `docker compose` and `make up`):
+
+```yaml
+services:
+  go2serve:
+    volumes:
+      - /home/your/website:/srv:ro
 ```
 
 For HTTPS, uncomment the relevant port and command lines in the same file. See the [Usage](#usage) section for details.
@@ -44,16 +53,21 @@ docker build -t go2serve .
 
 ### From source
 
-Requires Go 1.26+.
+Requires Go 1.26+ (the exact toolchain pinned in `go.mod` is downloaded automatically).
 
 ```bash
-go build -o go2serve .
+make build-bin
 ```
 
-To stamp a version into the binary at build time:
+This builds a static binary (`CGO_ENABLED=0`) with the same flags as the Docker build, so it is
+reproducible (see below). A plain `go build .` also works, but without those flags it may be
+dynamically linked and its hash will not match a release build.
+
+To stamp a different version string into the binary (this changes the binary, so its hash will
+no longer match a reproducible build of the release):
 
 ```bash
-go build -ldflags "-X main.version=v1.0" -o go2serve .
+CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "-s -w -X main.version=vX.Y.Z" -o go2serve .
 ```
 
 The current version is printed at startup and can be checked with:
@@ -87,7 +101,8 @@ trusting a binary from a stranger:
 make verify        # go mod verify, build, and print the binary's sha256
 ```
 
-Run from a clean checkout of a release tag. The printed `sha256` should match what another
+Run from a clean checkout of a release tag (`make verify` refuses to run on a modified tree, and
+always builds with the toolchain pinned in `go.mod`). The printed `sha256` should match what another
 builder **on the same OS and architecture** gets — that is the proof your binary is the
 published source and nothing else. A native Linux build of a given architecture matches the
 Docker build (`make build`) for that architecture, since both use the same flags and the
@@ -108,11 +123,16 @@ A valid signature confirms the tagged commit is the maintainer's. See
 
 ### HTTP only (LAN / internal)
 
-No certificates needed. Suitable for trusted networks.
+No certificates needed. Suitable for trusted networks only: traffic is unencrypted.
 
 ```bash
 go2serve --root /path/to/files
 ```
+
+On localhost or a LAN, also set `--allowed-hosts` to the names you use to reach the server
+(e.g. `--allowed-hosts localhost,files.lan,192.168.1.10`). Without it, a malicious web page
+opened by anyone on your network could use DNS rebinding to read your files through their
+browser.
 
 Docker:
 
@@ -156,7 +176,12 @@ docker run -p 80:8080 -p 443:8443 \
   go2serve --root /srv --cert /certs/cert.pem --key /certs/key.pem --host example.com
 ```
 
-Certificates are re-read from disk every 60 seconds, so rotation requires no restart.
+The certificate and key are loaded at startup, and go2serve exits with an error if they are
+missing, unreadable or don't match. They are re-read from disk every 60 seconds, so rotation
+requires no restart (a bad replacement is logged and the previous certificate kept).
+
+The certificate, key and Let's Encrypt cache directory must be **outside** `--root`; go2serve
+refuses to start otherwise, since they would be served as ordinary files.
 
 ---
 
@@ -167,23 +192,28 @@ Certificates are re-read from disk every 60 seconds, so rotation requires no res
 | `--version` | | Print version and exit |
 | `--root` | *(required)* | Directory to serve files from |
 | `--domain` | | Domain for Let's Encrypt. Enables HTTPS. Mutually exclusive with `--cert`/`--key`. |
-| `--host` | | Expected hostname for HTTP→HTTPS redirect validation (manual HTTPS mode). Requests with a different `Host` header are rejected with 400. Has no effect in HTTP-only or Let's Encrypt mode. |
-| `--cache-dir` | `/certs` | Directory to cache Let's Encrypt certificates |
-| `--cert` | | TLS certificate file (PEM). Requires `--key`. |
-| `--key` | | TLS private key file (PEM). Requires `--cert`. |
+| `--host` | | Hostname for the HTTP→HTTPS redirect (manual HTTPS mode, required there). Must be a bare hostname or IP address (no scheme, port or path). Requests with a different `Host` header are rejected with 400; others are redirected to `https://<host>/…` on port 443. Has no effect in HTTP-only or Let's Encrypt mode. |
+| `--cache-dir` | `/certs` | Directory to cache Let's Encrypt certificates and keys. Must be outside `--root`. |
+| `--cert` | | TLS certificate file (PEM). Requires `--key`. Must be outside `--root`. |
+| `--key` | | TLS private key file (PEM). Requires `--cert`. Must be outside `--root`. |
 | `--http-addr` | `:8080` | Address for the HTTP listener |
 | `--https-addr` | `:8443` | Address for the HTTPS listener |
-| `--timeout` | `30s` | Read timeout per request (time allowed to send the full request). Header reads are bounded separately at 5s. |
-| `--write-timeout` | `0` | Write timeout per request. `0` disables it, so large downloads are never truncated. With `0`, a client slowly draining a response is bounded only by `--max-conns` (and any fronting reverse proxy) — the idle timeout does not cover an in-progress transfer. Set a positive value to cap total response time per request. |
+| `--timeout` | `30s` | Read timeout per request (time allowed to send the full request). Keep-alive connections idle for twice this long are closed. Header reads are bounded separately at 5s. Must be greater than 0. |
+| `--write-timeout` | `0` | Absolute time limit for writing each response. `0` disables it, so large downloads are never truncated; slow readers are then handled by `--write-stall-timeout`. A positive value caps total response time per request. |
+| `--write-stall-timeout` | `60s` | When `--write-timeout` is `0`: drop a connection (on HTTP/2, reset the stream) once a single response write, at most 32 KB, does not complete within this long. A download of any size is never cut off while the client reads faster than about 32 KB per period (~0.5 KB/s at the default); a client that stops or nearly stops reading cannot hold its connection, or its HTTP/2 streams, forever. `0` disables. |
 | `--hsts-max-age` | `0` | If non-zero, sets `Strict-Transport-Security: max-age=N` on HTTPS responses. Only takes effect in HTTPS mode. Do not enable until HTTPS is confirmed working. |
 | `--csp` | | If set, the value is sent as the `Content-Security-Policy` header on every response. The appropriate value depends on the content being served. |
-| `--no-listing` | | Disable directory listings. Directories without an `index.html` return 403 instead of a file listing. |
-| `--max-conns` | `10000` | Maximum concurrent connections. `0` disables the limit. |
+| `--no-listing` | | Disable directory listings. Directories without a servable `index.html` return 403; a listing is never produced. |
+| `--max-conns` | `10000` | Maximum concurrent connections per listener. `0` disables the limit. |
+| `--max-conns-per-ip` | `100` | Maximum concurrent connections from one client IP (IPv6 per /64). Extra connections are closed immediately. `--trusted-proxies` are exempt. `0` disables the limit. |
 | `--rate-limit` | `100` | Per-IP requests per second. `0` disables rate limiting. |
 | `--rate-burst` | `200` | Per-IP burst allowance (initial and max tokens). |
-| `--trusted-proxies` | | Comma-separated IPs or CIDRs (e.g. `10.0.0.1,172.16.0.0/12`) whose `X-Forwarded-For` header is trusted for rate limiting. Without this, all requests are rate-limited by their direct connection address. |
+| `--trusted-proxies` | | Comma-separated IPs or CIDRs (e.g. `10.0.0.1,10.0.0.2`) whose `X-Forwarded-For` header is trusted for rate limiting, and which are exempt from `--max-conns-per-ip`. Without this, all requests are rate-limited by their direct connection address. |
+| `--allowed-hosts` | | Comma-separated hostnames accepted in the `Host` header for file requests; others get 421. Empty accepts any. Recommended for localhost/LAN use (blocks DNS rebinding). |
 
-In HTTPS mode, the HTTP listener redirects all requests to HTTPS. In HTTP-only mode, the HTTP listener serves files directly.
+In HTTPS mode, the HTTP listener redirects all requests to HTTPS. In HTTP-only mode, the HTTP listener serves files directly. Only `GET` and `HEAD` are accepted; other methods get 405.
+
+Invalid values (a negative duration or limit, a non-finite `--rate-limit`, `--root /`) stop go2serve at startup, and flags that have no effect in the selected mode are reported as warnings.
 
 ### Rate limiting
 
@@ -195,20 +225,23 @@ When behind a reverse proxy, all traffic arrives from the proxy's IP, which defe
 # Trust a single reverse proxy
 go2serve --root /srv --trusted-proxies 10.0.0.1
 
-# Trust a CIDR range (e.g. Docker network)
-go2serve --root /srv --trusted-proxies 172.17.0.0/16
+# Trust a reverse-proxy container by its fixed address
+# (give it a static ipv4_address on a user-defined compose network)
+go2serve --root /srv --trusted-proxies 172.20.0.10
 
 # Trust multiple proxies
 go2serve --root /srv --trusted-proxies 10.0.0.1,10.0.0.2
 ```
 
-Only the rightmost non-trusted IP in the `X-Forwarded-For` chain is used, which prevents clients from spoofing their IP by prepending fake entries to the header. Do not set `--trusted-proxies` to broad ranges — only include your actual proxy IPs.
+Only the rightmost non-trusted IP in the `X-Forwarded-For` chain is used, which prevents clients from spoofing their IP by prepending fake entries to the header. Entries may be bare IPs, `ip:port` or `[ipv6]:port`; if go2serve meets an entry it cannot parse, it stops and uses the proxy's own address rather than trusting anything further left.
+
+Only include your actual proxy IPs. In particular, never trust a whole Docker network such as `172.17.0.0/16`: it contains the bridge gateway, and in common setups (Docker Desktop, the userland proxy) every outside client arrives from the gateway address, so every client could set its own `X-Forwarded-For`. go2serve warns at startup about ranges broader than /24 (IPv4) or /64 (IPv6).
 
 ---
 
 ## Stopping and restarting
 
-The server shuts down gracefully on `SIGTERM` or `SIGINT` (Ctrl+C), finishing any in-flight requests before exiting.
+The server shuts down gracefully on `SIGTERM` or `SIGINT` (Ctrl+C), giving in-flight requests up to 10 seconds to finish before exiting. Longer downloads are cut off (Docker's default stop timeout is also 10 seconds).
 
 There is no built-in HTTP control endpoint — a shutdown endpoint on a public file server would be a security risk.
 

@@ -1,0 +1,53 @@
+# Tests, vet and vulnerability scan on every push and pull request, plus a
+# weekly run: go2serve pins its toolchain and modules exactly, so new Go
+# security advisories against those pins only surface if something checks.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 3 * * 1" # Mondays 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      # Actions are pinned by commit SHA, like everything else in this repo.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      # Build and test with exactly the toolchain pinned in go.mod.
+      - name: Use pinned toolchain
+        run: echo "GOTOOLCHAIN=$(sed -n 's/^toolchain //p' go.mod)" >> "$GITHUB_ENV"
+      - run: go version
+      - run: go mod verify
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build image
+        run: docker build -t go2serve:ci .
+      - name: Smoke test
+        run: |
+          mkdir -p site && echo ok > site/index.html
+          docker run -d --rm --name g2s -p 8080:8080 -v "$PWD/site:/srv:ro" go2serve:ci --root /srv
+          sleep 2
+          test "$(curl -fsS http://localhost:8080/)" = ok
+          docker stop g2s

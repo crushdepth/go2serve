@@ -1,0 +1,19 @@
+# Weekly update PRs for the pinned dependencies. Dependabot bumps the Go
+# modules, the base-image tag and digest, and the action SHAs. It does not
+# bump the `toolchain` line in go.mod: when it updates the golang base image,
+# update go.mod's toolchain to the same Go version in the same PR (the CI
+# govulncheck run reports when the pinned toolchain has known issues).
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

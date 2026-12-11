@@ -40,7 +40,7 @@ func setupRoot(t *testing.T) string {
 
 func newTestHandler(t *testing.T, root string, listing bool) http.Handler {
 	t.Helper()
-	h, err := newFileHandler(root, listing, "", "")
+	h, err := newFileHandler(root, listing)
 	if err != nil {
 		t.Fatal(err)
 	}
