@@ -81,11 +81,11 @@ Run it from a clean checkout of a release tag; the printed `sha256` should match
 another builder on the same OS/architecture gets.
 
 The pinned toolchain is used only under the default `GOTOOLCHAIN=auto` (which fetches
-`go1.26.3` automatically). If you have overridden `GOTOOLCHAIN=local` with a different Go
+`go1.26.12` automatically). If you have overridden `GOTOOLCHAIN=local` with a different Go
 patch, force the pinned one explicitly:
 
 ```bash
-GOTOOLCHAIN=go1.26.3 make verify
+GOTOOLCHAIN=go1.26.12 make verify
 ```
 
 A hash mismatch from a different toolchain means a different *compiler*, not a tampered

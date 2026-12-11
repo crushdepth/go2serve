@@ -1,0 +1,8 @@
+# Allow-list: send only what the build needs to the Docker daemon. This keeps
+# .git, local certs/keys, .env files and stray binaries out of the build context,
+# and keeps untracked files out of the builder layers.
+*
+!go.mod
+!go.sum
+!*.go
+*_test.go

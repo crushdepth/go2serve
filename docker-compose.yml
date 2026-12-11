@@ -1,4 +1,7 @@
 # Usage: docker compose -p go2serve up -d
+#
+# Local settings (your real content path, ports, flags) belong in
+# docker-compose.override.yml, which compose loads automatically and git ignores.
 
 services:
   go2serve:
@@ -11,12 +14,29 @@ services:
     volumes:
       - /path/to/files:/srv:ro
       # - /path/to/certs:/certs:ro   # uncomment for manual HTTPS certs
-      # - go2serve-certs:/certs      # uncomment for Let's Encrypt
+      # - go2serve-certs:/certs      # uncomment for Let's Encrypt (the only writable mount)
     command: ["--root", "/srv"]
     # HTTPS with manual certs:
     # command: ["--root", "/srv", "--cert", "/certs/cert.pem", "--key", "/certs/key.pem", "--host", "example.com"]
     # HTTPS with Let's Encrypt:
     # command: ["--root", "/srv", "--domain", "example.com"]
+
+    # Hardening. go2serve writes nothing except the Let's Encrypt cache in /certs,
+    # binds unprivileged ports and never needs to gain privileges.
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    # Backstops against memory/thread exhaustion. Generous for a static server;
+    # raise them if you raise --max-conns well above the default.
+    mem_limit: 512m
+    pids_limit: 1024
+    # Bound log growth: handshake errors and scanners can otherwise fill the disk.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 # Uncomment for Let's Encrypt:
 # volumes:
