@@ -68,6 +68,12 @@ A request passes through a small, explicit middleware chain assembled in `run()`
         │
         ▼
   ┌───────────────┐
+  │ requestLimit  │  per-IP in-progress requests (HTTP/2       (conn.go)
+  │               │  streams count) → header-only 429
+  └───────────────┘
+        │
+        ▼
+  ┌───────────────┐
   │ rateLimiter   │  per-IP token bucket → 429 if exhausted   (ratelimit.go)
   │   .wrap()     │
   └───────────────┘
@@ -123,7 +129,7 @@ This is the security core of the file server. `safeFS` implements `http.FileSyst
 
 Every refusal is `fs.ErrNotExist`, so `http.FileServer` answers 404 whether a path is hidden, escapes the root, is a FIFO or simply does not exist; the response never reveals what exists outside the root. A permission error on an in-root file stays a 403.
 
-The document root itself is canonicalized (symlinks resolved) **once at startup** in both `run()` and `newSafeFS`, so an attacker cannot swap the root symlink after launch.
+The document root itself is canonicalized (symlinks resolved) **once at startup** in both `run()` and `newSafeFS`, so an attacker cannot swap the root symlink after launch. The `os.Root` handle refers to that directory, not its path: if the directory is later replaced (a new tree renamed into place), go2serve keeps serving the old one, now possibly deleted, until restarted. Until then the policy checks run against the new tree while files are opened from the old one, so treat replacing the root like any other write to it: restart afterwards.
 
 **Why `os.Root`.** Checking a path and then opening it are two separate walks of the filesystem, so a writer who swaps a component for a symlink in between could redirect the open. `os.Root` (Go 1.24+) opens component by component and refuses to leave the root, so such a race can at worst select a different file *inside* the root. The policy decisions themselves (hidden files, listings) are still made on the resolved path before the open, which is why write access to the docroot is treated as trusted (see SECURITY.md).
 
@@ -155,7 +161,11 @@ A per-IP token bucket. Each client IP gets an `ipEntry` (tokens + last-seen time
 
 The response side deliberately has **no absolute deadline** by default (`--write-timeout 0`), so large downloads are never truncated. `IdleTimeout` does not cover an in-progress transfer, so the slow-read guard is the write-stall deadline instead: each write to the connection (at most 32 KB from `net/http`, one 16 KB record under TLS) must complete within the stall period, 60 seconds by default. A download of any size is never cut off while the client reads faster than about 0.5 KB/s; one that stops or nearly stops reading is dropped. `guardedConn` intentionally does not implement `io.ReaderFrom`, so `net/http` copies response bodies through `Write` in bounded chunks, each getting a fresh deadline.
 
-On HTTP/2 the connection deadline is not enough: a client can keep the TCP connection healthy while granting its streams no flow-control window, so the server never writes their data and each stream's handler would block forever with its file open, up to 250 per connection. `streamStallGuard` (`conn.go`, the outermost handler) therefore sets a per-stream write deadline through `http.ResponseController` before every response write on an HTTP/2 stream; when it expires the stream is reset and the handler returns. Setting a positive `--write-timeout` switches to an absolute per-response deadline and disables the stall deadline. These are defence-in-depth against trivial DoS, independent of the per-IP rate limiter.
+On HTTP/2 the connection deadline is not enough: a client can keep the TCP connection healthy while granting its streams no flow-control window, so the server never writes their data and each stream's handler would block forever with its file open, up to 100 per connection (`maxConcurrentStreams`; the net/http default is 250). `streamStallGuard` (`conn.go`, the outermost handler) therefore sets a per-stream write deadline through `http.ResponseController` before every response write on an HTTP/2 stream; when it expires the stream is reset and the handler returns. Setting a positive `--write-timeout` switches to an absolute per-response deadline and disables the stall deadline.
+
+The stall deadline bounds how long each stream is held, but not how many: one IP with `--max-conns-per-ip` connections could keep connections × streams of them waiting. The rate limiter does not bound this, because its own 429 has a body that waits on the same flow-control window. `requestLimit` (`conn.go`) therefore applies `--max-conns-per-ip` to in-progress requests too. A request on HTTP/2 holds its slot until its response body has been flushed. net/http would otherwise flush a small body (a 404, a 429) after the handler returns, uncounted, so `requestLimit` flushes it itself. Requests over the cap get a 429 with no body, which as a header-only HTTP/2 response cannot block. On HTTP/1 one connection carries one request at a time, so the connection cap already gives the same bound.
+
+These are defence-in-depth against trivial DoS, independent of the per-IP rate limiter.
 
 ---
 

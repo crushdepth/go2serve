@@ -37,14 +37,18 @@ Security fixes are made against the latest tagged release. Older tags are not pa
   `index.html` returns 403, and reading a directory fails outright, so a listing is never
   produced.
 - **Secrets next to content.** go2serve refuses to start if the TLS key, certificate or
-  Let's Encrypt cache is inside the document root, or if the root is `/`.
+  Let's Encrypt cache is inside the document root, or if the root is `/`. The check is by
+  path, as go2serve sees it: it does not detect a hard link, or a Docker bind mount whose
+  host directory is inside the one mounted as the document root.
 - **Transport security.** When HTTPS is enabled, TLS 1.2+ only (set explicitly in both
   HTTPS modes). The default, HTTP-only mode is unencrypted and meant for trusted networks.
 - **Response headers.** Optional HSTS (HTTPS listener only), configurable CSP, and the
   `X-Content-Type-Options`, `X-Frame-Options`, and `Referrer-Policy` headers are set on
   every response, including 429s and redirects. Only `GET` and `HEAD` are accepted.
-- **Resource exhaustion.** Per-IP token-bucket rate limiting; a per-IP concurrent-connection
-  cap and a global cap per listener; a write-stall timeout, per connection and per HTTP/2
+- **Resource exhaustion.** Per-IP token-bucket rate limiting; a per-IP cap on concurrent
+  connections and on in-progress requests (HTTP/2 streams count, until their response is
+  flushed), and a global connection cap per listener; at most 100 streams per HTTP/2
+  connection; a write-stall timeout, per connection and per HTTP/2
   stream, that drops clients that stop (or nearly stop) reading a response; bounded header size (32 KiB) and header/read/idle timeouts with a
   slowloris guard; throttled logging of TLS handshake errors. Flag values that would
   silently disable a limit (NaN, negative durations) are refused.

@@ -6,6 +6,7 @@ package main
 // Regression tests for the security hardening in v1.2.1.
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -14,6 +15,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"math/big"
@@ -279,6 +281,41 @@ func TestRedirectUsesConfiguredHost(t *testing.T) {
 	redirectHandler("2001:db8::1").ServeHTTP(rec, req)
 	if want := "https://[2001:db8::1]/a"; rec.Code != http.StatusMovedPermanently || rec.Header().Get("Location") != want {
 		t.Errorf("IPv6: got %d %q, want 301 %q", rec.Code, rec.Header().Get("Location"), want)
+	}
+}
+
+// The client controls only the path and query of the redirect target. An
+// opaque request-target ("http:@evil.com/x"), which net/http accepts, must not
+// be able to extend the authority.
+func TestRedirectRejectsOpaqueTarget(t *testing.T) {
+	srv := httptest.NewServer(redirectHandler("example.com"))
+	defer srv.Close()
+	for target, want := range map[string]string{
+		"http:@evil.com/x":       "",
+		"http:evil.com":          "",
+		"https:%2f%2fevil.com":   "",
+		"/a?b=c":                 "https://example.com/a?b=c",
+		"//evil.com/x":           "https://example.com//evil.com/x",
+		"http://example.com":     "https://example.com/",
+		"http://example.com/p?q": "https://example.com/p?q",
+	} {
+		c, err := net.Dial("tcp", srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n", target)
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		c.Close()
+		if err != nil {
+			t.Fatalf("%q: %v", target, err)
+		}
+		loc := resp.Header.Get("Location")
+		switch {
+		case want == "" && resp.StatusCode != http.StatusBadRequest:
+			t.Errorf("%q: got %d Location %q, want 400", target, resp.StatusCode, loc)
+		case want != "" && (resp.StatusCode != http.StatusMovedPermanently || loc != want):
+			t.Errorf("%q: got %d Location %q, want 301 %q", target, resp.StatusCode, loc, want)
+		}
 	}
 }
 

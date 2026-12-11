@@ -181,7 +181,10 @@ missing, unreadable or don't match. They are re-read from disk every 60 seconds,
 requires no restart (a bad replacement is logged and the previous certificate kept).
 
 The certificate, key and Let's Encrypt cache directory must be **outside** `--root`; go2serve
-refuses to start otherwise, since they would be served as ordinary files.
+refuses to start otherwise, since they would be served as ordinary files. The check compares
+paths as go2serve sees them, so it cannot detect a hard link, or (in Docker) a certs
+directory on the host that is itself inside the directory mounted as `/srv`. Keep certificates
+in a host directory that is not under your content directory.
 
 ---
 
@@ -190,7 +193,7 @@ refuses to start otherwise, since they would be served as ordinary files.
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--version` | | Print version and exit |
-| `--root` | *(required)* | Directory to serve files from |
+| `--root` | *(required)* | Directory to serve files from. It is opened once at startup: changing files inside it takes effect immediately, but replacing the directory itself (renaming a new tree into place, or repointing a symlink) needs a restart. |
 | `--domain` | | Domain for Let's Encrypt. Enables HTTPS. Mutually exclusive with `--cert`/`--key`. |
 | `--host` | | Hostname for the HTTP→HTTPS redirect (manual HTTPS mode, required there). Must be a bare hostname or IP address (no scheme, port or path). Requests with a different `Host` header are rejected with 400; others are redirected to `https://<host>/…` on port 443. Has no effect in HTTP-only or Let's Encrypt mode. |
 | `--cache-dir` | `/certs` | Directory to cache Let's Encrypt certificates and keys. Must be outside `--root`. |
@@ -205,7 +208,7 @@ refuses to start otherwise, since they would be served as ordinary files.
 | `--csp` | | If set, the value is sent as the `Content-Security-Policy` header on every response. The appropriate value depends on the content being served. |
 | `--no-listing` | | Disable directory listings. Directories without a servable `index.html` return 403; a listing is never produced. |
 | `--max-conns` | `10000` | Maximum concurrent connections per listener. `0` disables the limit. |
-| `--max-conns-per-ip` | `100` | Maximum concurrent connections from one client IP (IPv6 per /64). Extra connections are closed immediately. `--trusted-proxies` are exempt. `0` disables the limit. |
+| `--max-conns-per-ip` | `100` | Maximum concurrent connections from one client IP (IPv6 per /64), and maximum requests it can have in progress (HTTP/2 streams count). Extra connections are closed immediately; extra requests get 429. `--trusted-proxies` are exempt. `0` disables the limit. The limit applies to the address go2serve sees: if every client arrives from one address (see below), it is shared by all of them. |
 | `--rate-limit` | `100` | Per-IP requests per second. `0` disables rate limiting. |
 | `--rate-burst` | `200` | Per-IP burst allowance (initial and max tokens). |
 | `--trusted-proxies` | | Comma-separated IPs or CIDRs (e.g. `10.0.0.1,10.0.0.2`) whose `X-Forwarded-For` header is trusted for rate limiting, and which are exempt from `--max-conns-per-ip`. Without this, all requests are rate-limited by their direct connection address. |
@@ -236,6 +239,8 @@ go2serve --root /srv --trusted-proxies 10.0.0.1,10.0.0.2
 Only the rightmost non-trusted IP in the `X-Forwarded-For` chain is used, which prevents clients from spoofing their IP by prepending fake entries to the header. Entries may be bare IPs, `ip:port` or `[ipv6]:port`; if go2serve meets an entry it cannot parse, it stops and uses the proxy's own address rather than trusting anything further left.
 
 Only include your actual proxy IPs. In particular, never trust a whole Docker network such as `172.17.0.0/16`: it contains the bridge gateway, and in common setups (Docker Desktop, the userland proxy) every outside client arrives from the gateway address, so every client could set its own `X-Forwarded-For`. go2serve warns at startup about ranges broader than /24 (IPv4) or /64 (IPv6).
+
+In those same setups the rate limit and `--max-conns-per-ip` apply to the gateway address, so they are shared by every client: one client that uses up the limit (100 slow connections, say) locks everyone else out, and a busy site can hit it legitimately. Check which address go2serve sees for an outside client before relying on per-IP limits. If it is always the gateway, publish the port in a way that preserves client addresses (on Linux with Docker's default iptables setup, published ports keep IPv4 client addresses, but clients that reach an IPv4-only container over IPv6 arrive through the userland proxy) or put a reverse proxy in front and list it in `--trusted-proxies`. Failing that, raise `--max-conns-per-ip` or set it to `0` and rely on `--max-conns`.
 
 ---
 

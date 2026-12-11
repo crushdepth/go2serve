@@ -39,6 +39,11 @@ var version = "v1.2.0"
 // handler (including the rate limiter) runs.
 const maxHeaderBytes = 32 << 10
 
+// maxConcurrentStreams caps HTTP/2 streams per connection (the net/http
+// default is 250). 100 matches common server defaults and is ample for a
+// browser; the per-IP request cap (requestLimit) is the real bound.
+const maxConcurrentStreams = 100
+
 // config holds all runtime configuration parsed from command-line flags.
 type config struct {
 	root           string
@@ -87,7 +92,7 @@ func main() {
 	flag.StringVar(&cfg.csp, "csp", "", "Content-Security-Policy header value (omitted if empty)")
 	flag.BoolVar(&cfg.noListing, "no-listing", false, "return 403 for directories that have no servable index.html")
 	flag.IntVar(&cfg.maxConns, "max-conns", 10000, "maximum concurrent connections per listener (0 = unlimited)")
-	flag.IntVar(&cfg.maxConnsPerIP, "max-conns-per-ip", 100, "maximum concurrent connections per client IP, IPv6 per /64; --trusted-proxies are exempt (0 = unlimited)")
+	flag.IntVar(&cfg.maxConnsPerIP, "max-conns-per-ip", 100, "maximum concurrent connections, and concurrent requests (HTTP/2 streams count), per client IP, IPv6 per /64; --trusted-proxies are exempt (0 = unlimited)")
 	flag.Float64Var(&cfg.rateLimit, "rate-limit", 100, "per-IP requests per second (0 = unlimited)")
 	flag.IntVar(&cfg.rateBurst, "rate-burst", 200, "per-IP burst allowance")
 	flag.StringVar(&cfg.trustedProxies, "trusted-proxies", "", "comma-separated IPs/CIDRs whose X-Forwarded-For header is trusted")
@@ -344,6 +349,9 @@ func run(cfg config) error {
 		defer rl.stop()
 		handler = rl.wrap(handler)
 	}
+	// Outside the rate limiter, so that its 429s (which have a body, and on
+	// HTTP/2 can block on flow control) are counted too.
+	handler = requestLimit(handler, cfg.maxConnsPerIP, trustedNets)
 	// So 429s and other early responses carry the headers too.
 	handler = securityHeaders(handler, hstsValue, cfg.csp)
 
@@ -507,6 +515,7 @@ func newServer(addr string, h http.Handler, readTimeout, writeTimeout time.Durat
 		IdleTimeout:       readTimeout * 2,
 		MaxHeaderBytes:    maxHeaderBytes,
 		ErrorLog:          errorLog,
+		HTTP2:             &http.HTTP2Config{MaxConcurrentStreams: maxConcurrentStreams},
 	}
 }
 
@@ -569,9 +578,10 @@ func hostAllowList(next http.Handler, hosts []string) http.Handler {
 
 // redirectHandler returns a handler that issues a permanent redirect from HTTP
 // to HTTPS on the configured host. Requests whose Host header does not match
-// host are rejected with 400. The target is built from host, never from the
-// client's Host header, so no client input can steer it; it always points at
-// the default HTTPS port.
+// host are rejected with 400. The scheme and authority of the target come from
+// host, never from the client's Host header; it always points at the default
+// HTTPS port. The client supplies only the path and query, and the path must
+// start with "/", so it cannot extend or replace the authority.
 func redirectHandler(host string) http.Handler {
 	target := "https://" + host
 	if strings.Contains(host, ":") {
@@ -582,7 +592,23 @@ func redirectHandler(host string) http.Handler {
 			http.Error(w, "Bad Request", http.StatusBadRequest)
 			return
 		}
-		http.Redirect(w, r, target+r.URL.RequestURI(), http.StatusMovedPermanently)
+		// net/http accepts an opaque request-target such as "http:@evil.com/x"
+		// (scheme, no "//", no leading "/"). r.URL.RequestURI() returns that
+		// unchanged, so appending it to target would yield
+		// "https://example.com@evil.com/x". Only a rooted path is accepted.
+		p := r.URL.EscapedPath()
+		if r.URL.Opaque != "" || (p != "" && p[0] != '/') {
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+		if p == "" {
+			p = "/"
+		}
+		loc := target + p
+		if r.URL.ForceQuery || r.URL.RawQuery != "" {
+			loc += "?" + r.URL.RawQuery
+		}
+		http.Redirect(w, r, loc, http.StatusMovedPermanently)
 	})
 }
 

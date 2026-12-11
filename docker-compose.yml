@@ -13,7 +13,8 @@ services:
       # - "443:8443"   # uncomment for HTTPS
     volumes:
       - /path/to/files:/srv:ro
-      # - /path/to/certs:/certs:ro   # uncomment for manual HTTPS certs
+      # - /path/to/certs:/certs:ro   # uncomment for manual HTTPS certs; on the host this
+      #                              # must not be inside /path/to/files (go2serve cannot tell)
       # - go2serve-certs:/certs      # uncomment for Let's Encrypt (the only writable mount)
     command: ["--root", "/srv"]
     # HTTPS with manual certs:

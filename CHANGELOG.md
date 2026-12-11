@@ -19,8 +19,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   trusted proxies exempt) and write-stall timeout (`--write-stall-timeout`, default 60s)
   stop a single client from holding every connection slot. The stall timeout also applies
   per HTTP/2 stream, so a client cannot pin handlers and open files by withholding
-  HTTP/2 flow-control window. Request headers are capped at
-  32 KiB.
+  HTTP/2 flow-control window. `--max-conns-per-ip` also caps the requests one IP can have
+  in progress, counting HTTP/2 streams (and their unsent responses, including 429s), so
+  multiplexing cannot multiply it; HTTP/2 connections allow at most 100 concurrent
+  streams. Request headers are capped at 32 KiB.
 - `X-Forwarded-For` entries in `ip:port` / `[v6]:port` form are now parsed, and the walk
   stops at any entry it cannot parse. Previously such entries were skipped, so a client
   behind a proxy that appends ports could spoof its address and bypass rate limiting.
@@ -37,7 +39,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Security headers are now set on every response, including 429s and the HTTP→HTTPS
   redirect listener. Only `GET` and `HEAD` are accepted (others get 405).
 - The HTTP→HTTPS redirect target is built from `--host`/`--domain` instead of the
-  client's `Host` header. Both flags must be a bare hostname or IP address; a value with
+  client's `Host` header, and the client supplies only a rooted path and query: an
+  opaque request-target such as `http:@evil.com/x` is rejected with 400 instead of
+  producing `https://example.com@evil.com/x`. Both flags must be a bare hostname or IP address; a value with
   a scheme, port or path (which made every redirect fail with 400) is a startup error.
 - `.well-known` is exempt from the hidden-file policy only at the top level, and editor
   backups (`file~`, `#file#`) are now hidden.

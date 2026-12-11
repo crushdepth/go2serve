@@ -174,3 +174,100 @@ func TestHTTP2NormalDownloadUnaffected(t *testing.T) {
 		t.Logf("note: transfer took only %v; it should span several stall periods", el)
 	}
 }
+
+// One IP must not be able to hold more in-progress requests than
+// --max-conns-per-ip by multiplexing HTTP/2 streams that it never lets the
+// server answer. That includes requests the rate limiter refuses: a 429 has a
+// body, so it also waits on the zero flow-control window. Requests over the
+// cap must be refused at once with a header-only 429, which cannot block.
+func TestHTTP2RequestLimit(t *testing.T) {
+	root := t.TempDir()
+	os.WriteFile(filepath.Join(root, "big.bin"), make([]byte, 1<<20), 0o644)
+	certPath, keyPath := writeSelfSigned(t, t.TempDir())
+	tlsCfg, err := manualTLSConfig(certPath, keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fh, err := newFileHandler(root, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rl := newRateLimiter(1, 1, nil) // all but the first request get a 429 with a body
+	defer rl.stop()
+	const perIP, streams = 10, 80
+	inFlight := new(atomic.Int32) // requests admitted by requestLimit and not yet finished
+	counted := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inFlight.Add(1)
+		defer inFlight.Add(-1)
+		rl.wrap(fh).ServeHTTP(w, r)
+	})
+	h := streamStallGuard(securityHeaders(requestLimit(counted, perIP, nil), "", ""), 30*time.Second)
+	srv := newServer("", h, 30*time.Second, 0, nil)
+	srv.TLSConfig = tlsCfg
+	ln, err := listen("127.0.0.1:0", listenConfig{perIP: perIP, stall: 30 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.ServeTLS(ln, "", "")
+	defer srv.Close()
+
+	conn, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var wmu sync.Mutex
+	fr := http2.NewFramer(conn, conn)
+	conn.Write([]byte(http2.ClientPreface))
+	fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 0})
+
+	var refused atomic.Int32 // streams ended by a header-only 429
+	go func() {
+		dec := hpack.NewDecoder(4096, nil)
+		for {
+			f, err := fr.ReadFrame()
+			if err != nil {
+				return
+			}
+			switch f := f.(type) {
+			case *http2.SettingsFrame:
+				if !f.IsAck() {
+					wmu.Lock()
+					fr.WriteSettingsAck()
+					wmu.Unlock()
+				}
+			case *http2.HeadersFrame:
+				fields, _ := dec.DecodeFull(f.HeaderBlockFragment())
+				for _, hf := range fields {
+					if hf.Name == ":status" && hf.Value == "429" && f.StreamEnded() {
+						refused.Add(1)
+					}
+				}
+			}
+		}
+	}()
+
+	var hb bytes.Buffer
+	enc := hpack.NewEncoder(&hb)
+	for i := 0; i < streams; i++ {
+		hb.Reset()
+		enc.WriteField(hpack.HeaderField{Name: ":method", Value: "GET"})
+		enc.WriteField(hpack.HeaderField{Name: ":scheme", Value: "https"})
+		enc.WriteField(hpack.HeaderField{Name: ":authority", Value: "example.com"})
+		enc.WriteField(hpack.HeaderField{Name: ":path", Value: "/big.bin"})
+		wmu.Lock()
+		fr.WriteHeaders(http2.HeadersFrameParam{StreamID: uint32(2*i + 1), BlockFragment: hb.Bytes(), EndStream: true, EndHeaders: true})
+		wmu.Unlock()
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for refused.Load() < streams-perIP && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := refused.Load(); got != streams-perIP {
+		t.Errorf("%d streams refused with a header-only 429, want %d", got, streams-perIP)
+	}
+	if got := inFlight.Load(); got > perIP {
+		t.Errorf("%d requests in progress from one IP, want at most %d", got, perIP)
+	}
+}
