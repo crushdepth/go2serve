@@ -2,7 +2,7 @@
 # The tag (1.26.12-alpine) is informational; the @sha256 digest is what actually
 # fixes the image. Keep the Go patch in lockstep with the toolchain in go.mod.
 # To bump: docker buildx imagetools inspect golang:1.26-alpine, then update both.
-FROM golang:1.26.12-alpine@sha256:e48d0fb2a2d1aa6959b08cc4424ac6ec0f166af3812b6beec13b56dfc401c674 AS builder
+FROM golang:1.27.0-alpine@sha256:4c9fe60190a2a3350ddc51de80d0224b8a6698d12bdfc999fee45ea9d6c46dbc AS builder
 WORKDIR /build
 COPY go.mod go.sum ./
 # go mod verify fails the build if any cached module deviates from go.sum.
